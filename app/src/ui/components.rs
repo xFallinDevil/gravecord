@@ -674,7 +674,12 @@ impl Root {
                 cx,
             ),
             Component::Select(select) => self.component_select(message, component, select, cx),
-            Component::TextInput(_) | Component::Label { .. } => {
+            Component::TextInput(_)
+            | Component::Label { .. }
+            | Component::FileUpload(_)
+            | Component::RadioGroup(_)
+            | Component::CheckboxGroup(_)
+            | Component::Checkbox(_) => {
                 // These belong to a modal; in a message the official renderer shows its placeholder.
                 self.unsupported()
             }
@@ -814,7 +819,7 @@ impl Root {
                     .rounded(px(crate::ui::theme_radius(8.)))
                     .border_1()
                     .border_color(color("--border-subtle"))
-                    .bg(color("--background-surface-high"))
+                    .bg(color(crate::ui::settings::client_theme::card_fill()))
                     .when_some(accent, |this, accent| {
                         this.child(
                             div()
@@ -1388,7 +1393,7 @@ impl Root {
             .rounded(px(crate::ui::theme_radius(8.)))
             .border_1()
             .border_color(color("--border-subtle"))
-            .bg(color("--background-surface-high"))
+            .bg(color(crate::ui::settings::client_theme::card_fill()))
             .cursor_pointer()
             .flex()
             .items_center()

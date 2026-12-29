@@ -107,6 +107,8 @@ mod code_color_tests;
 #[cfg(all(test, feature = "capture"))]
 mod deletion_tests;
 #[cfg(all(test, feature = "capture"))]
+mod gradient_theme_tests;
+#[cfg(all(test, feature = "capture"))]
 mod menu_and_tab_tests;
 #[cfg(all(test, feature = "capture"))]
 mod popout_member_tests;
@@ -450,6 +452,7 @@ pub(crate) use plugin_hooks::{
 };
 #[cfg(feature = "capture")]
 pub(crate) use server_discovery::FORCE_ELIGIBLE;
+pub(crate) use settings::client_theme::message_placeholder;
 mod server_discovery_form;
 mod server_emoji;
 mod server_engagement;
@@ -1068,6 +1071,15 @@ impl Density {
             Self::Compact => 10.,
             Self::Default => 12.,
             Self::Spacious => 16.,
+        }
+    }
+
+    /// `--space-xl` (stylesheet 952007): 20 / 24 / 30.
+    pub(in crate::ui) fn space_xl(self) -> f32 {
+        match self {
+            Self::Compact => 20.,
+            Self::Default => 24.,
+            Self::Spacious => 30.,
         }
     }
 
@@ -3120,7 +3132,7 @@ impl Root {
         let mut setting_choices = voice.choices();
         setting_choices.extend(settings::prefs::restore());
         let composer = cx.new(|cx| {
-            let mut editor = Editor::new(editor_style(), cx);
+            let mut editor = Editor::new(message_box_style(), cx);
             editor.set_spellcheck(true);
             editor.set_markdown_preview(true);
             editor.set_ellipsis_placeholder(true);
@@ -5151,6 +5163,7 @@ impl Root {
                     hooked.as_ref().unwrap_or(&page),
                     started_ms,
                 );
+                self.message_logger_put_back(channel);
                 self.message_peek_on_messages_loaded(channel);
                 self.reinsert_local_sends(channel);
                 self.send_pump();
@@ -5279,10 +5292,13 @@ impl Root {
                     }
                 }
             }
-            Update::Fetched { key, body } => {
+            Update::Fetched { key, mut body } => {
                 let Some(key) = self.search_response_key(key, &body) else {
                     return;
                 };
+                if key.starts_with("profile:") {
+                    profile::keep_known_servers(&mut body, &self.stores.guilds);
+                }
                 if let Some(serial) = key.strip_prefix("focus-mode:").and_then(|s| s.parse().ok()) {
                     self.focus_mode_answered(serial, body["ok"].as_bool() == Some(true), cx);
                     return;
@@ -7848,6 +7864,13 @@ impl Root {
                     messages
                         .iter()
                         .filter_map(|m| m.extra.interaction.as_ref().map(|(_, u)| u.id)),
+                );
+                // Module 949744: the people a Server Hub message names.
+                users.extend(
+                    messages
+                        .iter()
+                        .filter_map(|m| m.extra.guild_space.as_ref())
+                        .flat_map(|data| data.users()),
                 );
             }
             if let Some(channel) = self.current_channel()
@@ -11857,6 +11880,9 @@ impl Root {
         // name at rest and selected (f4b2f93f), and lose to its unread, muted and connected ones; its
         // `.wrapper_TNyK-N:hover .name_TNyK-N` wins on every hovered row.
         let names = theme_text_surfaces();
+        let muted_color = dim
+            .then(settings::client_theme::muted_channel_color)
+            .flatten();
         let name_color = if selected {
             names.channel_name_selected_color
         } else if tint == "--channels-default" {
@@ -11865,6 +11891,7 @@ impl Root {
             None
         }
         .map(rgba)
+        .or(muted_color)
         .unwrap_or_else(|| color(tint));
         let name_hover = names.channel_name_hover_color.map(rgba);
         let rules = self
@@ -11890,6 +11917,9 @@ impl Root {
         };
         let name_group = group.clone();
         let glyph_hover_group = group.clone();
+        let glyph_muted = muted_color
+            .filter(|_| !in_stage)
+            .map(|muted| (muted, group.clone()));
         let name_dim_group = group.clone();
         let primary_badge = unread_badges::animated_number(
             motion::key(&("channel-badge", channel.id)),
@@ -12059,21 +12089,31 @@ impl Root {
                 this.opacity(0.5)
                     .group_hover(glyph_hover_group, |style| style.opacity(1.))
             })
-            .child(icon(
-                name,
-                20.,
-                if in_call || in_stage || occupied_voice {
-                    "--icon-voice-connected"
-                } else if selected {
-                    "--icon-strong"
-                } else if dim {
-                    "--icon-muted"
-                } else if important || mentions > 0 {
-                    "--icon-subtle"
-                } else {
-                    tint
-                },
-            ));
+            .child(
+                icon(
+                    name,
+                    20.,
+                    if in_call || in_stage || occupied_voice {
+                        "--icon-voice-connected"
+                    } else if selected {
+                        "--icon-strong"
+                    } else if dim {
+                        "--icon-muted"
+                    } else if important || mentions > 0 {
+                        "--icon-subtle"
+                    } else {
+                        tint
+                    },
+                )
+                .when_some(
+                    glyph_muted.filter(|_| !occupied_voice),
+                    |glyph, (muted, group)| {
+                        glyph.text_color(muted).group_hover(group, |style| {
+                            style.text_color(color("--interactive-text-hover"))
+                        })
+                    },
+                ),
+            );
         let glyph = match channel_icon::label(&facts) {
             Some(label) => self
                 .with_tip(
@@ -14759,7 +14799,7 @@ impl Root {
         let pins_unread = self
             .channel
             .is_some_and(|channel| self.stores.has_unread_pins(channel));
-        let header_fill = settings::client_theme::header_bar_background();
+        let header_fill = settings::client_theme::chat_header_bar_background();
         let members_title = (!in_call_area && self.member_list_shown())
             .then(theme_members_title)
             .flatten();
@@ -14840,7 +14880,7 @@ impl Root {
                 this.when(!theme_chat_header_border_none(), |this| {
                     this.border_b_1().border_color(color("--border-subtle"))
                 })
-                .bg(settings::client_theme::header_bar_background())
+                .bg(settings::client_theme::chat_header_bar_background())
             })
             .pl(px(if in_call_area { 16. } else { 15. }))
             .pr(px(right))
@@ -15987,7 +16027,7 @@ impl Root {
             }
             _ if mention => hsla("--mention-foreground"),
             // A hidden spoiler paints its text in the box's own color.
-            _ if style.spoiler => hsla("--spoiler-hidden-background"),
+            _ if style.spoiler => hsla(embed::spoiler_token()),
             _ => base,
         };
         let soundmoji = match span.kind {
@@ -15998,7 +16038,7 @@ impl Root {
             Some(self.soundmoji_box(sound, size, (size * 1.375).round()))
         } else if style.spoiler {
             // `.obscuredTextContentInner_0_7_Rr code { opacity: 0 }`: no box of its own that the text would show on.
-            Some(spoiler_box("--spoiler-hidden-background", style.code))
+            Some(spoiler_box(embed::spoiler_token(), style.code))
         } else if style.code {
             Some(inline_code_box())
         } else if let Some((icon, _)) = channel_pill {
@@ -16967,6 +17007,8 @@ impl Root {
             .account
             .premium_type
             .is_some_and(|tier| tier > 0);
+        let own_themed = settings::client_theme::reaction_look(true);
+        let others_themed = settings::client_theme::reaction_look(false);
         let pills: Vec<AnyElement> = bar
             .pills
             .into_iter()
@@ -16982,6 +17024,7 @@ impl Root {
                 } else {
                     reaction.me
                 };
+                let themed = if mine { own_themed } else { others_themed };
                 let count = if burst {
                     reaction.burst_count
                 } else {
@@ -17120,7 +17163,10 @@ impl Root {
                     .when_some(look, |this, look| {
                         this.bg(rgba_of(look.background, look.opacity))
                             .border_color(rgba_of(look.background, if mine { 1. } else { 0. }))
-                            .when(!mine && !leaving, |this| {
+                            .when_some(themed.filter(|_| !mine), |this, (_, border)| {
+                                this.border_color(border)
+                            })
+                            .when(!mine && !leaving && themed.is_none(), |this| {
                                 this.hover(|this| {
                                     this.border_color(color("--reaction-border-hover"))
                                 })
@@ -17134,11 +17180,14 @@ impl Root {
                                 inset: false,
                             }])
                     })
-                    .when(look.is_none() && mine, |this| {
+                    .when_some(themed.filter(|_| look.is_none()), |this, (fill, border)| {
+                        this.bg(fill).border_color(border)
+                    })
+                    .when(look.is_none() && mine && themed.is_none(), |this| {
                         this.bg(color("--reaction-background-reacted-default"))
                             .border_color(color("--reaction-border-reacted-default"))
                     })
-                    .when(look.is_none() && !mine, |this| {
+                    .when(look.is_none() && !mine && themed.is_none(), |this| {
                         // `17256`: `.high-contrast-mode .reaction_MmKct8` uses `--border-subtle` (`--border-strong` on hover).
                         let high_contrast = settings::client_theme::high_contrast_enabled();
                         this.bg(color("--reaction-background-default"))
@@ -17227,7 +17276,7 @@ impl Root {
                             .line_height(px(16.))
                             .font_weight(FontWeight(600.))
                             .text_color(if mine {
-                                color("--reaction-text-reacted-default")
+                                settings::client_theme::own_reaction_count()
                             } else {
                                 color("--text-subtle")
                             })
@@ -17331,21 +17380,30 @@ impl Root {
                     } else {
                         gpui::transparent_black()
                     })
-                    .bg(color("--reaction-background-default"))
-                    .hover(|this| {
-                        this.bg(color("--reaction-background-hover"))
-                            .border_color(color(
-                                if settings::client_theme::high_contrast_enabled() {
-                                    "--border-strong"
-                                } else {
-                                    "--reaction-border-hover"
-                                },
-                            ))
-                    })
-                    // `.reaction_MmKct8:active, .reactionBtn_MmKct8:active` (17256).
-                    .active(|this| {
-                        this.bg(color("--reaction-background-active"))
-                            .border_color(color("--reaction-border-active"))
+                    .map(|this| match others_themed {
+                        Some((fill, border)) => this
+                            .bg(fill)
+                            .when(!settings::client_theme::high_contrast_enabled(), |this| {
+                                this.border_color(border)
+                            })
+                            .hover(move |this| this.border_color(border)),
+                        None => this
+                            .bg(color("--reaction-background-default"))
+                            .hover(|this| {
+                                this.bg(color("--reaction-background-hover"))
+                                    .border_color(color(
+                                        if settings::client_theme::high_contrast_enabled() {
+                                            "--border-strong"
+                                        } else {
+                                            "--reaction-border-hover"
+                                        },
+                                    ))
+                            })
+                            // `.reaction_MmKct8:active, .reactionBtn_MmKct8:active` (17256).
+                            .active(|this| {
+                                this.bg(color("--reaction-background-active"))
+                                    .border_color(color("--reaction-border-active"))
+                            }),
                     })
                     .rule(motion::Rule::Reaction)
                     .child(self.anchor_probe(format!("{scope}reaction-add-{}", message.id)))
@@ -21084,9 +21142,7 @@ impl Root {
                                                         .truncate()
                                                         .text_size(px(crate::editor::FONT_SIZE))
                                                         .line_height(px(crate::editor::LINE_HEIGHT))
-                                                        .text_color(color(
-                                                            "--channel-text-area-placeholder",
-                                                        ))
+                                                        .text_color(message_placeholder())
                                                         .child(placeholder.clone()),
                                                 )
                                             }),
@@ -21295,6 +21351,14 @@ fn editor_style() -> EditorStyle {
             dark: hsla_from(SELECTION),
         },
         caret: crate::editor::StyleColor::Token("--text-default"),
+    }
+}
+
+/// [`editor_style`] for the box a message is written in, whose hint has a colour of its own under some colour themes.
+fn message_box_style() -> EditorStyle {
+    EditorStyle {
+        placeholder: crate::editor::StyleColor::MessagePlaceholder,
+        ..editor_style()
     }
 }
 
@@ -21567,7 +21631,7 @@ pub(crate) fn inline_code_box() -> BoxStyle {
         padding_x: px(3.72),
         height: px(20.),
         top: px(1.),
-        background: hsla("--background-code"),
+        background: settings::client_theme::code_fill().into(),
         border: hsla("--background-mod-strong"),
         radius: px(4.),
         text_line_height: px(18.),
@@ -21600,7 +21664,7 @@ fn preview_code_box() -> BoxStyle {
         padding_x: px(3.38),
         height: px(18.),
         top: px(0.),
-        background: hsla("--background-code"),
+        background: settings::client_theme::code_fill().into(),
         border: hsla("--background-mod-strong"),
         radius: px(4.),
         text_line_height: px(18.),
@@ -21959,7 +22023,6 @@ impl Render for Root {
         if autoscroll::active(&self.autoscroll) {
             self.hovered = None;
         }
-        self.interaction_modal_frame(window, cx);
         self.sync_timeout_banner(cx);
         let timeout_until = self.timeout_banner_until();
         let timeout_notice = self.timeout_notice(cx);
@@ -22062,6 +22125,8 @@ impl Render for Root {
             top.item_ix + usize::from(top.offset_in_item > px(0.)),
         );
         self.sync_focus(window, cx);
+        // After it, as a layer that opens takes the focus from the page below.
+        self.interaction_modal_frame(window, cx);
         self.passcode_frame(window, cx);
         self.composer_focus
             .set(self.composer.read(cx).focus_handle(cx).is_focused(window));
@@ -22385,7 +22450,10 @@ impl Render for Root {
             .track_focus(&self.focus)
             // Not in the pinned client: MessageClickActions follows held keys and presses (`plugin_hooks.rs`).
             .when(!crate::plugins::bypassed(), |root| {
-                plugin_hooks::follow_message_clicks(root, window.is_window_active())
+                plugin_hooks::follow_message_clicks(
+                    root,
+                    window.is_window_active() || self.input_in_popout(cx),
+                )
             })
             .on_key_down(cx.listener(Self::on_key))
             // Escape closes settings before the focused field, which would take it for itself, sees it.
@@ -23191,6 +23259,7 @@ impl Render for Root {
                         return;
                     }
                 }
+                this.interaction_modal_key(event, window, cx);
                 if this.keyboard_key(event, window, cx) {
                     cx.stop_propagation();
                     return;
